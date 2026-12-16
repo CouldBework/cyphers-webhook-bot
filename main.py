@@ -1,23 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-사이퍼즈 정기점검 업데이트 → Discord Webhook 봇 (표 기반 최종본 v2)
+사이퍼즈 업데이트 → Discord Webhook 봇
 
-- 공식 업데이트 페이지의 모든 <table>(역할군 고정 버프/전투 아이템/캐릭터 밸런싱)을
-  행(1열=이름, 2열=내용) 단위로 그대로 파싱 → 내용 누락 방지
-- 줄머리 불릿 기호("- ")만 제거하고 "-10%" 같은 음수 값은 보존
-- 표 밖의 문단형 '개발자 코멘트'도 별도 임베드로 전송
-- rowspan/colspan 확장 처리, Discord embed 제한(필드 1024자)에 맞춰 자동 분할
+- 업데이트 본문을 표시 순서대로 수집하고 새 제목과 다열 표도 유지
+- 캐릭터 표 안의 개발자 코멘트는 해당 행에만, 독립 코멘트는 별도 카드에 표시
+- Discord 크기 제한에 맞춰 본문을 버리지 않고 후속 카드로 분할
 - state.json 으로 마지막 전송 글 저장 → 중복 전송 방지
 """
 
 import os
 import re
 import json
-from collections import OrderedDict
 from urllib.parse import urljoin
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment, NavigableString
 
 BASE_URL = "https://cyphers.nexon.com"
 LIST_URL = f"{BASE_URL}/article/update"
@@ -35,25 +32,6 @@ HEADERS = {
 TIMEOUT = 20
 MAX_FIELD_VALUE = 1024
 MAX_FIELDS_PER_EMBED = 4
-
-# '스킬명(조작키)' 패턴: 박쥐(L), 사영도(2nd R), 라이트닝 스텝(SP) 등
-SKILL_KEY_PATTERN = re.compile(
-    r"\((?:[^)]*(?:L|R|E|F|SP|SL|LR|2nd|Shift|Tab|Wheel)[^)]*)\)", re.I
-)
-
-# 가격표(아이템 가격 조정 표) 판별용 헤더 키워드 → 이 표는 스킵
-PRICE_TABLE_HEADERS = {
-    "상의", "하의", "장갑", "신발", "손", "가슴", "허리", "발",
-    "1단계", "2단계", "3단계", "유니크/OM/공용", "레전더리",
-}
-
-# '변경 내용'으로 판단할 힌트 키워드 (스킬명 헤더 오분리 방지에 사용)
-CHANGE_HINTS = (
-    "쿨타임", "대미지", "증가", "감소", "조정", "적용", "체력", "공격력",
-    "방어", "흡혈", "보호막", "속도", "범위", "코인", "시야", "지속시간",
-    "딜레이", "관통", "경직", "무적", "넉백", "타격",
-)
-
 
 # ---------- 텍스트 정규화 ----------
 
@@ -76,15 +54,6 @@ def normalize_cell_line(text: str) -> str:
     return text
 
 
-def dedupe_consecutive(lines):
-    result, prev = [], None
-    for line in lines:
-        if line != prev:
-            result.append(line)
-        prev = line
-    return result
-
-
 def unique_keep_order(items):
     seen, result = set(), []
     for item in items:
@@ -99,18 +68,7 @@ def clip(text: str, max_len: int) -> str:
     return text if len(text) <= max_len else text[: max_len - 1] + "…"
 
 
-def looks_like_change_content(line: str) -> bool:
-    """그 줄이 '변경 내용'(스킬명이 아닌 실제 내용)인지 판단"""
-    if not line:
-        return False
-    if "→" in line:
-        return True
-    if any(k in line for k in CHANGE_HINTS):
-        return True
-    return bool(re.search(r"\d", line) and any(t in line for t in (":", "%", "초")))
-
-
-# ---------- 상태 저장 ----------
+# ---------- 상태 ----------
 
 def load_state():
     """state.json 전체를 보존 (업데이트 봇용 last_url + 매거진용 magazine_last_url)"""
@@ -147,7 +105,7 @@ def should_skip_line(line: str) -> bool:
     if not line:
         return True
 
-    skip_exact = {"목록", "댓글", "공유", "닫기", "TOP"}
+    skip_exact = {"목록", "댓글", "공유", "닫기", "TOP", "액션본능! 사이퍼즈", "*"}
 
     skip_contains = [
         "상세 변경 내용은 원문 확인",
@@ -184,6 +142,7 @@ def extract_topic_urls(html_text):
 
 def extract_title_from_soup(soup):
     for sel in [
+        ".board_view_tit > ul > li:first-child",
         "h1", ".title", ".subject", ".tit",
         ".view_tit", ".board_tit", ".article_tit",
     ]:
@@ -201,46 +160,17 @@ def extract_title_from_soup(soup):
     return "사이퍼즈 업데이트"
 
 
-def is_target_update_title(title: str) -> bool:
-    if not title:
-        return False
-    if "퍼스트 서버" in title:
-        return False
-    if "정기점검 업데이트" in title:
-        return True
-    return "업데이트" in title and "점검" in title
-
-
 def find_latest_target_post():
-    """최신 글부터 확인해서 '정기점검 업데이트' 글 하나를 찾아 반환"""
-    html_text = fetch_html(LIST_URL)
-    urls = extract_topic_urls(html_text)
-
+    """The official update list is newest first; do not filter by title wording."""
+    urls = extract_topic_urls(fetch_html(LIST_URL))
     if not urls:
         raise RuntimeError("업데이트 목록에서 글 URL을 찾지 못했습니다.")
-
-    for url in urls[:12]:
-        try:
-            soup = BeautifulSoup(fetch_html(url), "html.parser")
-            title = extract_title_from_soup(soup)
-            if is_target_update_title(title):
-                return url, title
-        except Exception as e:
-            print(f"[warn] 글 확인 실패: {url} / {e}")
-
-    fallback_url = urls[0]
-    try:
-        soup = BeautifulSoup(fetch_html(fallback_url), "html.parser")
-        fallback_title = extract_title_from_soup(soup)
-    except Exception:
-        fallback_title = None
-
-    return fallback_url, fallback_title
+    return urls[0]
 
 
 def pick_article_container(soup):
     for sel in [
-        ".board_view", ".board-view", ".view_cont", ".view_conts",
+        ".board_view_con", ".board_view", ".board-view", ".view_cont", ".view_conts",
         ".view_content", ".article_view", ".article-view", ".cont_view",
         ".contents", ".content", "#container",
     ]:
@@ -250,299 +180,9 @@ def pick_article_container(soup):
     return soup.body or soup
 
 
-def article_text_lines(soup):
-    container = pick_article_container(soup)
-    raw_lines = [normalize_line(s) for s in container.stripped_strings]
-    raw_lines = [line for line in raw_lines if line]
-    return dedupe_consecutive(raw_lines)
-
-
-# ---------- 섹션 분리 (표 밖 텍스트 기준) ----------
-
-def is_section_header(line: str):
-    normalized = normalize_line(line)
-    compact = re.sub(r"\s+", "", normalized).upper()
-
-    if compact.startswith("SYSTEM"):
-        return "system"
-    if normalized == "시스템":
-        return "system"
-
-    if compact.startswith("BALANCE"):
-        return "balance"
-    if "밸런스" in normalized or "밸런싱" in normalized:
-        return "balance"
-
-    if compact.startswith("ETC"):
-        return "etc"
-    if normalized == "기타" or "버그 수정" in normalized:
-        return "etc"
-
-    return None
-
-
-def split_sections(lines):
-    sections = {"system": [], "balance": [], "etc": []}
-    mode = None
-
-    for line in lines:
-        header = is_section_header(line)
-        if header:
-            mode = header
-            continue
-        if mode in sections:
-            sections[mode].append(line)
-
-    return sections
-
-
-def clean_lines(lines):
-    result = []
-    for raw in lines:
-        line = normalize_cell_line(raw)
-        if not line:
-            continue
-        if should_skip_line(line):
-            continue
-        if is_section_header(line):
-            continue
-        result.append(line)
-    return result
-
-
 def is_dev_comment_line(line: str) -> bool:
     normalized = normalize_line(line).strip("[]").lstrip("◎*•- ")
     return normalized.startswith("개발자 코멘트")
-
-
-def extract_standalone_dev_comments(lines):
-    """
-    표 밖에 문단으로 쓰인 '◎ 개발자 코멘트' 블록을 추출.
-    마커 뒤에 이어지는 긴 문단 줄들을 코멘트로 묶는다.
-    """
-    comments = []
-    current = None
-
-    for raw in lines:
-        line = normalize_cell_line(raw)
-        if not line or should_skip_line(line):
-            continue
-
-        if is_dev_comment_line(line):
-            if current:
-                comments.append(" ".join(current))
-            current = []
-            # '개발자 코멘트: 내용...' 한 줄 형태면 내용만 분리
-            inline = re.sub(r"^.*?개발자\s*코멘트\]?[:：]?\s*", "", line)
-            if inline and inline != line:
-                current.append(inline)
-            continue
-
-        if current is None:
-            continue
-
-        # 코멘트 문단은 보통 긴 문장. 짧은 제목성 줄이 나오면 문단 끝으로 판단.
-        if len(line) < 25 or line.startswith("*") or looks_like_change_content(line) and len(line) < 40:
-            comments.append(" ".join(current))
-            current = None
-            continue
-
-        current.append(line)
-
-    if current:
-        comments.append(" ".join(current))
-
-    return unique_keep_order(comments)
-
-
-# ---------- 표 구조 파싱 (rowspan / colspan 처리) ----------
-
-def expand_table_rows(table):
-    """
-    <table>을 rowspan/colspan 확장한 2차원 그리드로 변환.
-    각 셀은 (tag_name, text) 형태. 텍스트는 줄바꿈(\\n) 보존.
-    """
-    grid = {}
-    tracked = []  # (row_idx, col_idx, rowspan_remaining, tag, text)
-
-    for r, tr in enumerate(table.select("tr")):
-        col = 0
-        occupied = set()
-        # 이전 행에서 rowspan 으로 이어지는 셀 채우기
-        for (ri, ci, remaining, tag, text) in tracked:
-            if remaining > 0 and ci not in occupied:
-                grid[(r, ci)] = (tag, text)
-                occupied.add(ci)
-
-        for cell in tr.select("th, td"):
-            while col in occupied:
-                col += 1
-
-            tag = cell.name
-            text = cell.get_text("\n", strip=True)
-
-            rowspan = int(cell.get("rowspan", 1) or 1)
-            colspan = int(cell.get("colspan", 1) or 1)
-
-            for dc in range(colspan):
-                grid[(r, col + dc)] = (tag, text)
-
-            if rowspan > 1:
-                tracked.append((r, col, rowspan, tag, text))
-
-            col += colspan
-
-        # rowspan 잔여 횟수 갱신
-        new_tracked = []
-        for (ri, ci, remaining, tag, text) in tracked:
-            if ri == r:
-                continue
-            new_tracked.append((ri, ci, remaining - 1, tag, text))
-        tracked = new_tracked
-
-    if not grid:
-        return []
-
-    max_row = max(r for (r, _) in grid)
-    max_col = max(c for (_, c) in grid)
-
-    rows = []
-    for r in range(max_row + 1):
-        rows.append([grid.get((r, c), (None, "")) for c in range(max_col + 1)])
-
-    return rows
-
-
-def split_cell_into_entries(cell_text: str):
-    """
-    셀 텍스트를 [(이름, [줄...]), ...] 로 구조화.
-
-    - '스킬명(조작키)' 줄은 스킬 헤더로 인식 (단, 뒤에 변경 내용이 붙어 있으면 내용 줄로 취급)
-      예: '궁극기(E) 쿨타임 -10%→-15%, SL스킬 쿨타임 -5%' → 스킬 분리 없이 내용 한 줄로 보존
-    - '개발자 코멘트' 줄은 별도 엔트리로 분리
-    - '기본 스탯' / '캐릭터 스탯' 줄도 스킬 헤더로 취급
-    """
-    entries = []
-    current = None
-
-    lines = [l for l in (normalize_cell_line(x) for x in cell_text.split("\n")) if l]
-
-    for line in lines:
-        if is_dev_comment_line(line):
-            current = ["개발자 코멘트", []]
-            entries.append(current)
-            continue
-
-        if line in ("기본 스탯", "캐릭터 스탯"):
-            current = [line, []]
-            entries.append(current)
-            continue
-
-        # 스킬명(조작키) 헤더 검사: 이름+키 뒤에 내용이 없어야 헤더로 인정
-        m = re.match(
-            r"^([가-힣A-Za-z0-9\s·ㆍ'/-]{1,30}" + SKILL_KEY_PATTERN.pattern + r")\s*(.*)$",
-            line,
-        )
-        if m:
-            rest = normalize_line(m.group(2))
-            if not rest or not looks_like_change_content(rest):
-                current = [normalize_line(m.group(1)), []]
-                entries.append(current)
-                if rest:
-                    current[1].append(rest)
-                continue
-            # 뒤에 변경 내용이 붙어 있으면 → 그냥 내용 줄 (ex. 궁극기(E) 쿨타임 -10%→-15%)
-
-        if current is None:
-            current = ["변경 내용", []]
-            entries.append(current)
-
-        current[1].append(line)
-
-    return [(name, ls) for name, ls in entries if ls or name not in ("변경 내용",)]
-
-
-def extract_table_sections(soup):
-    """
-    페이지의 모든 <table>에서 밸런스 데이터를 행 단위로 수집.
-    1열=이름(역할군/오브젝트/캐릭터), 2열=내용. 가격표는 제외.
-
-    반환: OrderedDict {이름: [(이름, [줄...]), ...]}
-    이전 버전의 '스킬 패턴이 있는 행만 통과' 조건을 없애서
-    스트라이커/컨트롤러 역할군 버프처럼 스킬 패턴이 없는 행도 누락되지 않음.
-    """
-    result = OrderedDict()
-
-    for table in soup.select("table"):
-        rows = expand_table_rows(table)
-        if not rows:
-            continue
-
-        # 가격표(상의/1단계...)는 제외
-        first_texts = {normalize_line(c[1]) for c in rows[0] if c[1]}
-        if first_texts & PRICE_TABLE_HEADERS:
-            continue
-
-        for row in rows:
-            if len(row) < 2:
-                continue
-
-            name = normalize_line(row[0][1])
-            detail = row[1][1]
-
-            if not name or not detail:
-                continue
-
-            entries = split_cell_into_entries(detail)
-            if not entries:
-                continue
-
-            if name in result:
-                # rowspan 으로 이어진 행: 중복 엔트리 방지하며 병합
-                existing = result[name]
-                for entry in entries:
-                    if entry not in existing:
-                        existing.append(entry)
-            else:
-                result[name] = list(entries)
-
-    return result
-
-
-# ---------- 요약 텍스트 ----------
-
-def build_summary_text(lines, max_len=900):
-    cleaned = clean_lines(lines)
-    if not cleaned:
-        return "내용 없음"
-
-    out = []
-    current_len = 0
-    for line in cleaned:
-        bullet = f"- {line}"
-        if current_len + len(bullet) + 1 > max_len:
-            out.append("- …")
-            break
-        out.append(bullet)
-        current_len += len(bullet) + 1
-
-    return clip("\n".join(out), MAX_FIELD_VALUE)
-
-
-# ---------- 밸런스 필드 생성 ----------
-
-def build_skill_block(skill_name, lines):
-    """스킬(또는 항목) 하나의 블록 텍스트"""
-    if not lines:
-        return ""
-
-    if skill_name in ("변경 내용",):
-        # 역할군 버프처럼 스킬 구분이 없는 경우: 굵은 헤더 없이 불릿만
-        return "\n".join(f"　{l}" for l in lines).strip()
-
-    out = [f"■ {skill_name}"]
-    out += [f"　{l}" for l in lines]
-    return "\n".join(out).strip()
 
 
 def chunk_text_blocks(blocks, max_len=950):
@@ -553,7 +193,18 @@ def chunk_text_blocks(blocks, max_len=950):
     current = []
     current_len = 0
 
+    pieces = []
     for block in blocks:
+        while len(block) > max_len:
+            cut = max(block.rfind("\n", 0, max_len + 1), block.rfind(" ", 0, max_len + 1))
+            if cut <= 0:
+                cut = max_len
+            pieces.append(block[:cut].rstrip())
+            block = block[cut:].lstrip()
+        if block:
+            pieces.append(block)
+
+    for block in pieces:
         add_len = len(block) + (2 if current else 0)
         if current and current_len + add_len > max_len:
             chunks.append("\n\n".join(current))
@@ -568,78 +219,6 @@ def chunk_text_blocks(blocks, max_len=950):
 
     return chunks
 
-
-def build_balance_fields_from_tables(table_sections):
-    """표 기반: 행(역할군/오브젝트/캐릭터)별 필드 생성. 길면 자동 분할."""
-    fields = []
-
-    for name, entries in table_sections.items():
-        blocks = []
-        comments = []
-
-        for entry_name, lines in entries:
-            if entry_name == "개발자 코멘트":
-                comments.append("\n".join(f"　{x}" for x in lines))
-                continue
-            block = build_skill_block(entry_name, lines)
-            if block:
-                blocks.append(block)
-
-        for comment in comments:
-            blocks.append("■ 개발자 코멘트\n" + comment)
-
-        if not blocks:
-            continue
-
-        chunks = chunk_text_blocks(blocks, max_len=950)
-        total = len(chunks)
-
-        for idx, chunk in enumerate(chunks, start=1):
-            field_name = name if total == 1 else f"{name} ({idx}/{total})"
-            fields.append({
-                "name": clip(field_name, 256),
-                "value": clip(chunk, MAX_FIELD_VALUE),
-                "inline": False,
-            })
-
-    return fields
-
-
-def build_balance_fallback_fields(lines):
-    """표가 아예 없는 옛 글용 fallback: 텍스트 줄을 묶어서 전송"""
-    cleaned = clean_lines(lines)
-    if not cleaned:
-        return []
-
-    chunks = []
-    current = []
-    current_len = 0
-    for line in cleaned:
-        bullet = f"- {line}"
-        if current and current_len + len(bullet) + 1 > 950:
-            chunks.append("\n".join(current))
-            current = [bullet]
-            current_len = len(bullet)
-        else:
-            current.append(bullet)
-            current_len += len(bullet) + 1
-    if current:
-        chunks.append("\n".join(current))
-
-    fields = []
-    total = len(chunks)
-    for idx, chunk in enumerate(chunks, start=1):
-        name = "밸런스 원문" if total == 1 else f"밸런스 원문 ({idx}/{total})"
-        fields.append({
-            "name": clip(name, 256),
-            "value": clip(chunk, MAX_FIELD_VALUE),
-            "inline": False,
-        })
-
-    return fields
-
-
-# ---------- 매거진 파싱 (텍스트/이미지/영상 혼합) ----------
 
 def extract_magazine_topic_urls(html_text):
     """매거진 목록 페이지에서 /article/magazine/topic/NNNN 링크 수집 (최신순)"""
@@ -864,100 +443,195 @@ def run_magazine_check(state):
 
 # ---------- 게시글 파싱 ----------
 
+def patch_link(url, target):
+    absolute = urljoin(url, target or "")
+    if not target or not absolute.startswith(("https://", "http://")):
+        return ""
+    return absolute.replace(" ", "%20").replace(")", "%29")
+
+
+def patch_tokens(root, url, *, structure=True):
+    """Extract content in source order, with no fixed list of section headings."""
+    blocks = {"article", "section", "div", "p", "ul", "ol", "li", "table",
+              "tr", "td", "th", "caption", "h1", "h2", "h3", "h4", "h5", "h6",
+              "blockquote", "figure", "figcaption"}
+    ignored = {"style", "script", "noscript", "button", "header", "footer", "nav"}
+    tokens, parts = [], []
+
+    def flush():
+        line = normalize_line("".join(parts))
+        if line and not should_skip_line(line):
+            tokens.append(("text", line))
+        parts.clear()
+
+    def walk(node):
+        if isinstance(node, Comment):
+            return
+        if isinstance(node, NavigableString):
+            parts.append(str(node))
+            return
+        name = node.name
+        if name in ignored or node.get("hidden") is not None:
+            return
+        if structure and name == "table":
+            flush()
+            tokens.append(("table", node))
+            return
+        if structure and (name in {"h1", "h2"} or
+                          (name in {"h3", "h4", "h5", "h6"} and
+                           "highlight" in node.get("class", []))):
+            heading = normalize_line(node.get_text(" ", strip=True))
+            if heading:
+                flush()
+                tokens.append(("heading" if name == "h1" else "subheading", heading))
+            return
+        if structure and (name in {"div", "blockquote", "p", "h3"}):
+            if name != "div" or "txc-textbox" in node.get("class", []):
+                if node.find("table") is None:
+                    first = next(node.stripped_strings, "")
+                    if is_dev_comment_line(first):
+                        flush()
+                        note_lines = [t for _, t in patch_tokens(node, url, structure=False)]
+                        marker = re.sub(r"^.*?개발자\s*코멘트\s*[:：]?\s*", "", note_lines[0])
+                        notes = ([marker] if marker else []) + note_lines[1:]
+                        if notes:
+                            tokens.append(("note", "\n".join(notes)))
+                        return
+        if name == "a":
+            link = patch_link(url, node.get("href"))
+            label = normalize_line(node.get_text(" ", strip=True))
+            if link and label:
+                parts.append(f"[{label.strip('[]').replace(']', '］')}]({link})")
+                return
+        if name in {"img", "iframe", "video", "source"}:
+            link = patch_link(url, node.get("data-src") or node.get("src") or node.get("poster"))
+            if link and not re.search(r"/(?:ico_64px_|thum_cp\.)", link):
+                label = normalize_line(node.get("alt") or node.get("title") or
+                                       ("이미지" if name == "img" else "영상")).replace("]", "］")
+                parts.append(f" [{label}]({link}) ")
+            return
+        if name == "br" or name in blocks:
+            flush()
+        for child in node.children:
+            walk(child)
+        if name in blocks:
+            flush()
+
+    walk(root)
+    flush()
+    return tokens
+
+
+def patch_table_fields(table, url, section):
+    """Keep every physical cell, even for tables with new or irregular columns."""
+    fields = []
+    caption = table.find("caption", recursive=False)
+    if caption:
+        fields.append((section, "\n".join(t for _, t in patch_tokens(caption, url, structure=False))))
+    carried = None
+    remaining = 0
+    for row in table.find_all("tr"):
+        if row.find_parent("table") is not table:
+            continue
+        cells = row.find_all(["td", "th"], recursive=False)
+        texts = ["\n".join(t for _, t in patch_tokens(cell, url, structure=False)).strip()
+                 for cell in cells]
+        if remaining:
+            label = carried
+            remaining -= 1
+        elif len(cells) >= 2 and cells[0].name == "th" and any(texts[1:]):
+            source_label = texts.pop(0)
+            label = normalize_line(cells[0].get_text(" ", strip=True)) or section
+            if source_label != label:
+                texts.insert(0, source_label)
+            span = cells[0].get("rowspan", "")
+            remaining = max(0, int(span) - 1) if str(span).isdigit() else 0
+            carried = label
+        else:
+            label = section
+        if len(texts) > 1 and all("\n" not in x for x in texts):
+            value = " | ".join(x or "—" for x in texts)
+        else:
+            value = "\n\n".join(x for x in texts if x)
+        if value:
+            fields.append((label, value))
+    if not fields:
+        fallback = "\n".join(t for _, t in patch_tokens(table, url, structure=False))
+        if fallback:
+            fields.append((section, fallback))
+    return fields
+
+
+def collect_patch_groups(soup, url):
+    groups = []
+    section = "업데이트 안내"
+    subsection = None
+    fields, lines = [], []
+
+    def flush_text():
+        if lines:
+            fields.append((subsection or section, "\n".join(lines)))
+            lines.clear()
+
+    def flush_group():
+        flush_text()
+        if fields:
+            groups.append((section, list(fields)))
+            fields.clear()
+
+    for kind, data in patch_tokens(pick_article_container(soup), url):
+        prefix = kind in ("text", "subheading") and re.match(
+            r"^(UPDATE|SYSTEM|BALANCE|ETC)\s*[.．:：]", data, re.I
+        )
+        if kind == "heading" or prefix:
+            flush_group()
+            section, subsection = data, None
+        elif kind == "subheading":
+            flush_text()
+            subsection = data
+        elif kind == "table":
+            flush_text()
+            fields.extend(patch_table_fields(data, url, subsection or section))
+        elif kind == "note":
+            flush_group()
+            groups.append(("개발자 코멘트", [(subsection or section, data)]))
+        else:
+            # Keep all text, not only lines matching a known category.
+            lines.append(re.sub(r"^\*\s+", "- ", data))
+    flush_group()
+    return groups
+
+
 def parse_post(url):
     soup = BeautifulSoup(fetch_html(url), "html.parser")
+    groups = collect_patch_groups(soup, url)
+    if not groups:
+        raise RuntimeError("업데이트 본문이 비어 있어 전송하지 않았습니다.")
+    return {"title": extract_title_from_soup(soup), "url": url, "groups": groups}
 
-    title = extract_title_from_soup(soup)
-    lines = article_text_lines(soup)
-    sections = split_sections(lines)
-
-    system_summary = build_summary_text(sections["system"], max_len=900)
-    etc_summary = build_summary_text(sections["etc"], max_len=900)
-
-    table_sections = extract_table_sections(soup)
-    balance_dev_comments = extract_standalone_dev_comments(sections["balance"])
-
-    return {
-        "title": title,
-        "url": url,
-        "system_summary": system_summary,
-        "etc_summary": etc_summary,
-        "table_sections": table_sections,
-        "balance_dev_comments": balance_dev_comments,
-        "balance_raw_lines": sections["balance"],
-    }
-
-
-# ---------- Discord 전송 ----------
 
 def build_payloads(post):
     payloads = []
-
-    # 1) 첫 메시지: 제목 + 시스템
-    first_fields = []
-    if post["system_summary"] != "내용 없음":
-        first_fields.append({
-            "name": "시스템",
-            "value": post["system_summary"],
-            "inline": False,
-        })
-
-    payloads.append({
-        "embeds": [{
-            "title": clip(post["title"], 256),
-            "url": post["url"],
-            "description": "원문은 제목을 눌러 확인할 수 있습니다.",
-            "color": 0x5865F2,
-            "fields": first_fields,
-        }]
-    })
-
-    # 2) 표 밖 문단형 '밸런스 개발자 코멘트' (역할군 조정 방향 등)
-    if post["balance_dev_comments"]:
-        for chunk in chunk_text_blocks(post["balance_dev_comments"], max_len=950):
-            payloads.append({
-                "embeds": [{
-                    "title": "밸런스 개발자 코멘트",
-                    "url": post["url"],
-                    "color": 0xF1C40F,
-                    "fields": [{
-                        "name": "코멘트",
-                        "value": clip(chunk, MAX_FIELD_VALUE),
-                        "inline": False,
-                    }],
-                }]
-            })
-
-    # 3) 밸런스 상세 (표 전체 → 실패 시 fallback)
-    balance_fields = build_balance_fields_from_tables(post["table_sections"])
-    if not balance_fields:
-        balance_fields = build_balance_fallback_fields(post["balance_raw_lines"])
-
-    for i in range(0, len(balance_fields), MAX_FIELDS_PER_EMBED):
-        payloads.append({
-            "embeds": [{
-                "title": "밸런스 상세",
-                "url": post["url"],
-                "color": 0x2ECC71,
-                "fields": balance_fields[i:i + MAX_FIELDS_PER_EMBED],
-            }]
-        })
-
-    # 4) 버그 수정 / 기타
-    if post["etc_summary"] != "내용 없음":
-        payloads.append({
-            "embeds": [{
-                "title": "버그 수정 / 기타",
-                "url": post["url"],
-                "color": 0x95A5A6,
-                "fields": [{
-                    "name": "기타",
-                    "value": post["etc_summary"],
-                    "inline": False,
-                }],
-            }]
-        })
-
+    for section, block_fields in post["groups"]:
+        fields = []
+        for name, value in block_fields:
+            if not value:
+                continue
+            chunks = chunk_text_blocks([value], max_len=MAX_FIELD_VALUE)
+            for i, chunk in enumerate(chunks, 1):
+                suffix = f" ({i}/{len(chunks)})" if len(chunks) > 1 else ""
+                fields.append({"name": clip(name, 256 - len(suffix)) + suffix,
+                               "value": chunk, "inline": False})
+        for i in range(0, len(fields), MAX_FIELDS_PER_EMBED):
+            first = not payloads
+            title = post["title"] if first else section
+            description = section if first and section != title else ""
+            embed = {"title": clip(title, 256), "url": post["url"],
+                     "color": 0xF1C40F if section == "개발자 코멘트" else 0x5865F2,
+                     "fields": fields[i:i + MAX_FIELDS_PER_EMBED]}
+            if description:
+                embed["description"] = clip(description, 256)
+            payloads.append({"embeds": [embed], "allowed_mentions": {"parse": []}})
     return payloads
 
 
@@ -985,20 +659,16 @@ def main():
 
     # --- 1) 정기점검 업데이트 체크 ---
     try:
-        latest_url, latest_title = find_latest_target_post()
+        latest_url = find_latest_target_post()
         print("최신 URL:", latest_url)
-        print("최신 제목:", latest_title)
 
         if state.get("last_url") == latest_url:
             print("새 업데이트 없음")
         else:
             post = parse_post(latest_url)
-            if latest_title and latest_title.strip():
-                post["title"] = latest_title
+            print("최신 제목:", post["title"])
 
-            print("system 요약 존재:", post["system_summary"] != "내용 없음")
-            print("표 섹션 수:", len(post["table_sections"]))
-            print("표 밖 개발자 코멘트 수:", len(post["balance_dev_comments"]))
+            print("업데이트 본문 카드 그룹 수:", len(post["groups"]))
 
             send_post_to_discord(post)
             state["last_url"] = latest_url

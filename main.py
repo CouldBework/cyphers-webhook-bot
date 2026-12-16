@@ -610,28 +610,93 @@ def parse_post(url):
     return {"title": extract_title_from_soup(soup), "url": url, "groups": groups}
 
 
+PATCH_CONTENT_LIMIT = 1950  # Headroom below Discord's webhook content limit.
+PATCH_SUPPRESS_EMBEDS = 1 << 2
+
+
+def patch_message_size(text):
+    # Count conservatively for emoji and other non-BMP characters.
+    return len(text.encode("utf-16-le")) // 2
+
+
+def split_patch_line(line, limit):
+    """Split an unusually long source line without dropping any of its text."""
+    while patch_message_size(line) > limit:
+        end = min(len(line), limit)
+        while patch_message_size(line[:end]) > limit:
+            end -= 1
+        # Prefer whitespace and keep ordinary Markdown links intact.
+        for link in re.finditer(r"\[[^\]\n]+\]\([^\n]+?\)", line):
+            if link.start() < end < link.end() and link.start() > 0:
+                end = link.start()
+                break
+        space = line.rfind(" ", 0, end)
+        if space > end // 2 and not any(
+            m.start() < space < m.end()
+            for m in re.finditer(r"\[[^\]\n]+\]\([^\n]+?\)", line)
+        ):
+            end = space + 1
+        yield line[:end]
+        line = line[end:]
+    yield line
+
+
 def build_payloads(post):
+    """Render update posts as Discord headings and blockquotes, not cards."""
     payloads = []
+    banner = f"# {clip(post['title'], 256)}\n[공식 패치노트 원문]({post['url']})"
+    current = banner
+
+    def flush():
+        nonlocal current
+        if current:
+            payloads.append({"content": current, "flags": PATCH_SUPPRESS_EMBEDS,
+                             "allowed_mentions": {"parse": []}})
+            current = ""
+
     for section, block_fields in post["groups"]:
-        fields = []
+        section_heading = f"## {clip(section, 256)}"
+        shown_section = False
+        previous_label = None
         for name, value in block_fields:
             if not value:
                 continue
-            chunks = chunk_text_blocks([value], max_len=MAX_FIELD_VALUE)
-            for i, chunk in enumerate(chunks, 1):
-                suffix = f" ({i}/{len(chunks)})" if len(chunks) > 1 else ""
-                fields.append({"name": clip(name, 256 - len(suffix)) + suffix,
-                               "value": chunk, "inline": False})
-        for i in range(0, len(fields), MAX_FIELDS_PER_EMBED):
-            first = not payloads
-            title = post["title"] if first else section
-            description = section if first and section != title else ""
-            embed = {"title": clip(title, 256), "url": post["url"],
-                     "color": 0xF1C40F if section == "개발자 코멘트" else 0x5865F2,
-                     "fields": fields[i:i + MAX_FIELDS_PER_EMBED]}
-            if description:
-                embed["description"] = clip(description, 256)
-            payloads.append({"embeds": [embed], "allowed_mentions": {"parse": []}})
+            show_label = name != section and name != previous_label
+            label = f"### {clip(name, 256)}" if name != section else ""
+            field_headings = ([] if shown_section else [section_heading]) + ([label] if show_label else [])
+            field_body = "\n".join(f"> {line}" if line else ">" for line in value.split("\n"))
+            continuation = "\n".join([section_heading, *([label] if label else []), field_body])
+            if current and patch_message_size(continuation) <= PATCH_CONTENT_LIMIT and (
+                patch_message_size(current + "\n\n" + "\n".join([*field_headings, field_body]))
+                > PATCH_CONTENT_LIMIT
+            ):
+                flush()
+                shown_section = False
+                show_label = bool(label)
+            new_field = True
+            for raw_line in value.split("\n"):
+                line = raw_line.strip()
+                line = re.sub(r"^(?:[•◦○]|\*)\s+", "- ", line)
+                line = re.sub(r"^[■◎]\s*개발자\s*코멘트\s*[:：]?\s*$",
+                              "**개발자 코멘트**", line)
+                # Reserve room to repeat the heading(s) on a continuation message.
+                limit = PATCH_CONTENT_LIMIT - patch_message_size(section_heading + label) - 8
+                for part in split_patch_line(line, limit):
+                    quote = f"> {part}" if part else ">"
+                    headings = ([] if shown_section else [section_heading])
+                    if new_field and show_label:
+                        headings.append(label)
+                    prefix = "\n\n" if current and (headings or (new_field and previous_label != name)) else "\n" if current else ""
+                    addition = prefix + "\n".join([*headings, quote])
+                    if patch_message_size(current + addition) > PATCH_CONTENT_LIMIT:
+                        flush()
+                        headings = [section_heading] + ([label] if label else [])
+                        addition = "\n".join([*headings, quote])
+                    current += addition
+                    shown_section = True
+                    new_field = False
+            previous_label = name
+    flush()
     return payloads
 
 
@@ -668,7 +733,7 @@ def main():
             post = parse_post(latest_url)
             print("최신 제목:", post["title"])
 
-            print("업데이트 본문 카드 그룹 수:", len(post["groups"]))
+            print("업데이트 본문 섹션 수:", len(post["groups"]))
 
             send_post_to_discord(post)
             state["last_url"] = latest_url

@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from main import MAX_FIELD_VALUE, build_payloads, chunk_text_blocks, parse_post
+from main import PATCH_CONTENT_LIMIT, build_payloads, parse_post, patch_message_size, send_post_to_discord
 
 URL = "https://cyphers.nexon.com/article/update/topic/123"
 HTML = """<title>게임 홈페이지</title><h1>사이트 이름</h1>
@@ -26,28 +26,28 @@ class PatchNoteTests(unittest.TestCase):
         with patch("main.fetch_html", return_value=html):
             return parse_post(URL)
 
-    def cards(self, html=HTML):
-        return [p["embeds"][0] for p in build_payloads(self.parse(html))]
+
+    def messages(self, html=HTML):
+        return [p["content"] for p in build_payloads(self.parse(html))]
 
     def test_client_and_system_output(self):
-        first, *rest = self.cards()
-        self.assertEqual(first["title"], "12월 17일 정기점검 업데이트")
-        client = "\n".join(f["value"] for f in first["fields"])
-        self.assertIn("64비트와 DirectX 11 지원", client)
-        self.assertIn("로딩 속도 개선", client)
-        self.assertIn("전체 화면 모드 제거", client)
-        system = next(c for c in rest if c["title"] == "SYSTEM. 시스템")
-        self.assertIn("- 이벤트 종료 [안내 보기](https://cyphers.nexon.com/event)", system["fields"][0]["value"])
-        self.assertNotIn("전체 화면 모드", rest[-1]["fields"][0]["value"])
+        body = "\n".join(self.messages())
+        self.assertTrue(body.startswith("# 12월 17일 정기점검 업데이트"))
+        self.assertIn(f"[공식 패치노트 원문]({URL})", body)
+        self.assertIn("## UPDATE. 64비트 클라이언트 적용\n### 환경 개선", body)
+        self.assertIn("> - 64비트와 DirectX 11 지원", body)
+        self.assertIn("> - 로딩 속도 개선", body)
+        self.assertIn("> - 전체 화면 모드 제거", body)
+        self.assertIn("## SYSTEM. 시스템\n> - 이벤트 종료 [안내 보기](https://cyphers.nexon.com/event)", body)
 
-    def test_only_outside_table_comments_get_separate_card(self):
-        cards = self.cards()
-        notes = next(c for c in cards if c["title"] == "개발자 코멘트")
-        self.assertIn("역할군 전반에 걸쳐", notes["fields"][0]["value"])
-        self.assertNotIn("특정 캐릭터에 대해서만", notes["fields"][0]["value"])
-        detail = next(c for c in cards if c["title"] == "BALANCE. 전장 밸런스")
-        self.assertEqual(detail["fields"][0]["name"], "테스트 캐릭터")
-        self.assertIn("특정 캐릭터에 대해서만", detail["fields"][0]["value"])
+    def test_only_general_notes_are_separate(self):
+        body = "\n".join(self.messages())
+        notes = body.split("## 개발자 코멘트", 1)[1].split("## BALANCE.", 1)[0]
+        self.assertIn("역할군 전반에 걸쳐", notes)
+        self.assertNotIn("특정 캐릭터에 대해서만", notes)
+        detail = body.split("### 테스트 캐릭터", 1)[1]
+        self.assertIn("특정 캐릭터에 대해서만", detail)
+        self.assertEqual(body.count("특정 캐릭터에 대해서만"), 1)
 
     def test_unknown_sections_and_extra_table_columns(self):
         extra = """<h1>FEATURE. 새로운 종류</h1><h2>새 분류</h2>
@@ -55,30 +55,36 @@ class PatchNoteTests(unittest.TestCase):
         <table><tr><th rowspan="2">신규 아이템</th><td>변경 전 100</td><td>변경 후 200</td></tr>
         <tr><td>추가 조건</td><td>세 번째 열도 포함</td></tr></table>
         <div><img src="/sample.png" alt="설명 그림"></div>"""
-        cards = self.cards(HTML.replace("<h1>SYSTEM.", extra + "<h1>SYSTEM."))
-        feature = next(c for c in cards if c["title"] == "FEATURE. 새로운 종류")
-        body = "\n".join(f["value"] for f in feature["fields"])
-        for expected in ("처음 등장", "이용약관 변경 안내", "변경 전 100", "변경 후 200", "추가 조건",
-                         "세 번째 열도 포함", "[설명 그림](https://cyphers.nexon.com/sample.png)"):
+        body = "\n".join(self.messages(HTML.replace("<h1>SYSTEM.", extra + "<h1>SYSTEM.")))
+        for expected in ("## FEATURE. 새로운 종류", "처음 등장", "이용약관 변경 안내",
+                         "변경 전 100", "변경 후 200", "추가 조건", "세 번째 열도 포함",
+                         "[설명 그림](https://cyphers.nexon.com/sample.png)"):
             self.assertIn(expected, body)
-        self.assertEqual([f["name"] for f in feature["fields"]].count("신규 아이템"), 2)
+        self.assertEqual(body.count("### 신규 아이템"), 1)
 
-    def test_unknown_long_section_is_not_truncated(self):
-        extra = "<h1>NEW. 공지</h1><p>" + "가" * 4500 + "마지막 문장</p>"
-        cards = self.cards(HTML.replace("<h1>SYSTEM.", extra + "<h1>SYSTEM."))
-        fields = [f["value"] for c in cards if c["title"] == "NEW. 공지" for f in c["fields"]]
-        self.assertEqual("".join(fields), "가" * 4500 + "마지막 문장")
-        self.assertTrue(all(len(f) <= MAX_FIELD_VALUE for f in fields))
+    def test_long_sections_and_emoji_are_not_truncated(self):
+        paragraph = "한😀" * 2000 + "마지막 문장"
+        extra = f"<h1>NEW. 공지</h1><p>{paragraph}</p>"
+        messages = self.messages(HTML.replace("<h1>SYSTEM.", extra + "<h1>SYSTEM."))
+        self.assertTrue(all(patch_message_size(m) <= PATCH_CONTENT_LIMIT for m in messages))
+        body = "\n".join(messages).split("## NEW. 공지", 1)[1].split("## SYSTEM.", 1)[0]
+        self.assertEqual("".join(line[2:] for line in body.splitlines() if line.startswith("> ")), paragraph)
+        self.assertTrue(all(m.startswith("## NEW. 공지") for m in messages[1:-1]))
 
     def test_update_without_client_section(self):
         old = HTML[:HTML.index("<h1>UPDATE.")] + HTML[HTML.index("<h1>SYSTEM."):]
-        self.assertIn("이벤트 종료", self.cards(old)[0]["fields"][0]["value"])
+        self.assertIn("이벤트 종료", self.messages(old)[0])
 
-    def test_long_paragraph_is_not_truncated(self):
-        paragraph = "가" * (MAX_FIELD_VALUE * 2 + 10)
-        chunks = chunk_text_blocks([paragraph], MAX_FIELD_VALUE)
-        self.assertEqual("".join(chunks), paragraph)
-        self.assertTrue(all(0 < len(c) <= MAX_FIELD_VALUE for c in chunks))
+    def test_webhook_sends_plain_text_without_mentions_or_previews(self):
+        post = self.parse()
+        with patch("main.send_payload") as send:
+            send_post_to_discord(post)
+        self.assertEqual(send.call_count, len(build_payloads(post)))
+        for call in send.call_args_list:
+            payload = call.args[0]
+            self.assertNotIn("embeds", payload)
+            self.assertEqual(payload["allowed_mentions"], {"parse": []})
+            self.assertEqual(payload["flags"], 4)
 
 
 if __name__ == "__main__":

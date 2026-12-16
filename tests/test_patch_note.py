@@ -51,14 +51,14 @@ class PatchNoteTests(unittest.TestCase):
 
     def test_unknown_sections_and_extra_table_columns(self):
         extra = """<h1>FEATURE. 새로운 종류</h1><h2>새 분류</h2>
-        <p>알림에 처음 등장하는 본문</p>
+        <p>알림에 처음 등장하는 본문과 이용약관 변경 안내</p>
         <table><tr><th rowspan="2">신규 아이템</th><td>변경 전 100</td><td>변경 후 200</td></tr>
         <tr><td>추가 조건</td><td>세 번째 열도 포함</td></tr></table>
         <div><img src="/sample.png" alt="설명 그림"></div>"""
         cards = self.cards(HTML.replace("<h1>SYSTEM.", extra + "<h1>SYSTEM."))
         feature = next(c for c in cards if c["title"] == "FEATURE. 새로운 종류")
         body = "\n".join(f["value"] for f in feature["fields"])
-        for expected in ("처음 등장", "변경 전 100", "변경 후 200", "추가 조건",
+        for expected in ("처음 등장", "이용약관 변경 안내", "변경 전 100", "변경 후 200", "추가 조건",
                          "세 번째 열도 포함", "[설명 그림](https://cyphers.nexon.com/sample.png)"):
             self.assertIn(expected, body)
         self.assertEqual([f["name"] for f in feature["fields"]].count("신규 아이템"), 2)

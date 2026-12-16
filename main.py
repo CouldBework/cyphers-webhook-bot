@@ -460,7 +460,7 @@ def patch_tokens(root, url, *, structure=True):
 
     def flush():
         line = normalize_line("".join(parts))
-        if line and not should_skip_line(line):
+        if line and line not in {"액션본능! 사이퍼즈", "*"}:
             tokens.append(("text", line))
         parts.clear()
 
